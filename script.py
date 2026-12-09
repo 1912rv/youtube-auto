@@ -24,11 +24,11 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import cairosvg
 import chess
 import chess.pgn
-import chess.svg
 import edge_tts
 import numpy as np
 import requests
@@ -465,6 +465,12 @@ def fit_text(text, limit=48):
   return lines
 
 
+class BoardArrow(NamedTuple):
+  tail: int
+  head: int
+  color: str
+
+
 def generate_board_pil(board, arrows=None, size_px=BOARD_SIZE, perspective=None):
   image = Image.new("RGB", (size_px, size_px), "#F0D9B5")
   draw = ImageDraw.Draw(image)
@@ -522,9 +528,8 @@ def generate_board_pil(board, arrows=None, size_px=BOARD_SIZE, perspective=None)
           (start_rank + 0.5) * square_size,
       )
       end = ((7 - end_file + 0.5) * square_size, (end_rank + 0.5) * square_size)
-    arrow_color = getattr(arrow, "color", None) or "#00E676"
     line_width = max(8, square_size // 16)
-    draw.line((start, end), fill=arrow_color, width=line_width)
+    draw.line((start, end), fill=arrow.color, width=line_width)
     direction = np.array(end) - np.array(start)
     length = np.linalg.norm(direction)
     if length:
@@ -534,7 +539,7 @@ def generate_board_pil(board, arrows=None, size_px=BOARD_SIZE, perspective=None)
       base = tip - unit * (square_size * 0.28)
       left = base + perpendicular * (square_size * 0.14)
       right = base - perpendicular * (square_size * 0.14)
-      draw.polygon([tuple(tip), tuple(left), tuple(right)], fill=arrow_color)
+      draw.polygon([tuple(tip), tuple(left), tuple(right)], fill=arrow.color)
 
   return image
 
@@ -865,10 +870,10 @@ def run_pipeline():
   if last_move_uci:
     try:
       last_move = chess.Move.from_uci(last_move_uci)
-      opponent_arrow = chess.svg.Arrow(
+      opponent_arrow = BoardArrow(
           last_move.from_square,
           last_move.to_square,
-          color="#FF9F1C",
+          "#FF9F1C",
       )
     except ValueError:
       pass
@@ -895,7 +900,7 @@ def run_pipeline():
       is_player_move = solution_board.turn == board.turn
       move_number = solution_board.fullmove_number
       move_side = "WHITE" if solution_board.turn == chess.WHITE else "BLACK"
-      arrow = chess.svg.Arrow(move.from_square, move.to_square, color="#00E676")
+      arrow = BoardArrow(move.from_square, move.to_square, "#00E676")
 
       solution_board.push(move)
       if is_player_move:
