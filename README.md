@@ -44,6 +44,17 @@ The preview is written to:
 
 Use `--no-upload` for a normal render that should also skip YouTube upload. The GitHub workflow uploads only from a manual run or its schedule; pushing code does not upload a video.
 
+## Generate a Verified 9:16 Chess-Tactics Video
+
+The standalone generator creates a real MP4 from Magnus Carlsen's latest available Chess.com game, with board highlights, arrows, captions, and Edge-TTS voiceover. Any engine continuation beyond the recorded game is labelled as analysis, not a played move:
+
+```bash
+python generate_tactic_video.py --preview
+python generate_tactic_video.py --output output/magnus_latest_game.mp4
+```
+
+The default render is 1080×1920, uses the existing `piece_assets` directory, and validates every UCI move against the source FEN before drawing it. The source PGN is [Jospem vs. Magnus Carlsen, Dec. 3, 2026](https://www.chess.com/game/live/188658313566).
+
 To use a different output directory:
 
 ```powershell

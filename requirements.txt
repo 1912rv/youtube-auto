@@ -5,6 +5,7 @@ numpy
 scipy
 edge-tts
 moviepy
+imageio-ffmpeg
 google-api-python-client
 google-auth-oauthlib
 google-auth-httplib2
