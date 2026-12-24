@@ -55,6 +55,18 @@ python generate_tactic_video.py --output output/magnus_latest_game.mp4
 
 The default render is 1080×1920, uses the existing `piece_assets` directory, and validates every UCI move against the source FEN before drawing it. The source PGN is [Jospem vs. Magnus Carlsen, Dec. 3, 2026](https://www.chess.com/game/live/188658313566).
 
+### Standalone `chess_short.py` workflow
+
+The standalone generator uses a seven-second challenge timer, previews the opponent's last move, animates each solution arrow, and adds Stockfish-backed evaluation when Stockfish is available. It selects fresh puzzles rated `2000+` by default and prefers tactical themes. The default YouTube visibility is **private** so you can review the upload before publishing it.
+
+For a local preview with a selected channel and puzzle filters:
+
+```powershell
+python chess_short.py --channel 2 --rating 2200 --theme fork --preview
+```
+
+The rendered video and `metadata.json` are saved under `output\<date>\<puzzle-id>\`; `puzzle_history.json` tracks puzzle details and upload links. `--preview` and `--no-upload` both skip YouTube authentication and upload. For uploads, `--channel 1` or `--channel 2` selects `channel1_token.json` or `channel2_token.json`; `--token` can specify another OAuth token file. Set `STOCKFISH_PATH` if Stockfish is not available on `PATH`.
+
 To use a different output directory:
 
 ```powershell
