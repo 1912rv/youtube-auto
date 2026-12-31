@@ -57,16 +57,19 @@ SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 WIDTH, HEIGHT = 1080, 1920
 BOARD_SIZE = 960
 FPS = 30
+MOVE_TRANSITION_FRAMES = 8
 MIN_PUZZLE_SECONDS = 10.0
 COUNTDOWN_SECONDS = 10
 MIN_SOLUTION_SECONDS = 4.0
 MIN_PUZZLE_RATING = int(os.environ.get("MIN_PUZZLE_RATING", "2600"))
 PUZZLE_FETCH_ATTEMPTS = int(os.environ.get("PUZZLE_FETCH_ATTEMPTS", "8"))
+PUZZLE_RETRY_DELAY_SECONDS = float(os.environ.get("PUZZLE_RETRY_DELAY_SECONDS", "1.1"))
 VOICE_NAME = os.environ.get("VOICE_NAME", "en-US-ChristopherNeural")
 BACKGROUND_VOLUME = float(os.environ.get("BACKGROUND_VOLUME", "0.35"))
 MIN_SOLUTION_MOVES = int(os.environ.get("MIN_SOLUTION_MOVES", "2"))
 MAX_SOLUTION_MOVES = int(os.environ.get("MAX_SOLUTION_MOVES", "5"))
 PUZZLE_HISTORY_LIMIT = int(os.environ.get("PUZZLE_HISTORY_LIMIT", "100"))
+YOUTUBE_UPLOAD_ATTEMPTS = int(os.environ.get("YOUTUBE_UPLOAD_ATTEMPTS", "3"))
 
 HOOKS = [
     "♟️ FIND THE BEST MOVE",
@@ -111,6 +114,15 @@ def set_clip_audio(video_clip, audio_clip):
   )
 
 
+def remove_temporary_files(file_paths):
+  removed = 0
+  for file_path in file_paths:
+    if file_path and os.path.exists(file_path):
+      os.remove(file_path)
+      removed += 1
+  return removed
+
+
 def duck_audio_during_voice(audio_clip, voice_intervals, duck_level=0.28):
   def apply_ducking(get_frame, time_value):
     times = np.asarray(time_value)
@@ -124,6 +136,24 @@ def duck_audio_during_voice(audio_clip, voice_intervals, duck_level=0.28):
     return frames * factor[..., np.newaxis]
 
   return audio_clip.transform(apply_ducking)
+
+
+def normalize_audio_clip(audio_clip, target_rms=0.16):
+  if audio_clip is None:
+    return None
+
+  duration = float(audio_clip.duration)
+  sample_times = np.linspace(0, max(duration, 1e-3), max(64, int(duration * 20)))
+  frames = np.asarray(audio_clip.get_frame(sample_times), dtype=np.float32)
+  rms = float(np.sqrt(np.mean(np.square(frames))))
+  if rms < 1e-6:
+    return audio_clip
+
+  gain = min(3.0, max(0.35, target_rms / rms))
+  try:
+    return audio_clip.with_volume_scaled(gain)
+  except AttributeError:
+    return audio_clip.volumex(gain)
 
 
 def format_srt_time(seconds):
@@ -303,17 +333,22 @@ def fetch_puzzle_from_lichess():
 
   for attempt in range(PUZZLE_FETCH_ATTEMPTS):
     if attempt:
-      time.sleep(1.1)
-    response = requests.get(
-        url,
-        headers=headers,
-        params={"fresh": time.time_ns()},
-        timeout=30,
-    )
-    if response.status_code == 429:
-      break
-    response.raise_for_status()
-    puzzle_json = response.json()
+      time.sleep(PUZZLE_RETRY_DELAY_SECONDS)
+    try:
+      response = requests.get(
+          url,
+          headers=headers,
+          params={"fresh": time.time_ns()},
+          timeout=30,
+      )
+      if response.status_code == 429:
+        time.sleep(PUZZLE_RETRY_DELAY_SECONDS)
+        continue
+      response.raise_for_status()
+      puzzle_json = response.json()
+    except (requests.RequestException, json.JSONDecodeError) as exc:
+      print(f"⚠️ Lichess fetch attempt {attempt + 1} failed: {exc}")
+      continue
     puzzle_id = puzzle_json.get("puzzle", {}).get("id")
     if puzzle_id in seen_ids:
       continue
@@ -329,13 +364,13 @@ def fetch_puzzle_from_lichess():
     if unsuitable_themes.intersection(set(themes)):
       continue
     try:
-      get_board_from_puzzle_json(puzzle_json)
+      board, solution_moves, _ = get_board_from_puzzle_json(puzzle_json)
+      validate_puzzle_solution(board, solution_moves)
     except (ValueError, chess.IllegalMoveError):
       continue
-    if isinstance(rating, int):
+    if isinstance(rating, int) and rating >= MIN_PUZZLE_RATING:
       candidates.append((rating, puzzle_json))
-      if rating >= MIN_PUZZLE_RATING:
-        break
+      break
 
   if not candidates:
     raise RuntimeError(
@@ -446,6 +481,30 @@ def get_board_from_puzzle_json(puzzle_json):
       last_move_san = previous_board.san(last_move)
 
   return board, solution, last_move_san or last_move_uci
+
+
+def validate_puzzle_solution(board, solution):
+  if not isinstance(solution, list) or not solution:
+    raise ValueError("Puzzle does not contain a solution line.")
+
+  validation_board = board.copy()
+  player_turn = validation_board.turn
+  for index, move_uci in enumerate(solution):
+    if not isinstance(move_uci, str):
+      raise ValueError("Puzzle solution contains an invalid move.")
+    try:
+      move = chess.Move.from_uci(move_uci)
+    except ValueError as exc:
+      raise ValueError("Puzzle solution contains malformed UCI.") from exc
+    if move not in validation_board.legal_moves:
+      raise ValueError(
+          f"Puzzle solution move {index + 1} ({move_uci}) is illegal."
+      )
+    if index % 2 == 0 and validation_board.turn != player_turn:
+      raise ValueError("Puzzle solution player moves do not alternate correctly.")
+    validation_board.push(move)
+
+  return validation_board
 
 
 # ---------------- PIECE SVG RENDERER ----------------
@@ -703,6 +762,33 @@ def generate_board_pil(board, arrows=None, size_px=BOARD_SIZE, perspective=None)
   return image
 
 
+def validate_reel_frame(frame):
+  if frame.shape != (HEIGHT, WIDTH, 3):
+    raise ValueError(
+        f"Invalid reel frame size: {frame.shape}, expected"
+        f" {(HEIGHT, WIDTH, 3)}."
+    )
+  if not np.isfinite(frame).all():
+    raise ValueError("Reel frame contains invalid pixel values.")
+  if np.unique(frame.reshape(-1, 3), axis=0).shape[0] < 32:
+    raise ValueError("Reel frame appears blank or has insufficient visual detail.")
+  return frame
+
+
+def create_move_transition_frames(source_frame, target_frame):
+  source = Image.fromarray(source_frame)
+  target = Image.fromarray(target_frame)
+  return [
+      validate_reel_frame(
+          np.asarray(
+              Image.blend(source, target, (frame_index + 1) / MOVE_TRANSITION_FRAMES),
+              dtype=np.uint8,
+          )
+      )
+      for frame_index in range(MOVE_TRANSITION_FRAMES)
+  ] + [target_frame]
+
+
 def create_reel_frame_array(
     board_pil,
     hook_text,
@@ -714,6 +800,7 @@ def create_reel_frame_array(
     last_move_text=None,
     caption=None,
     puzzle_link="",
+    status_text=None,
 ):
   canvas = Image.new("RGB", (WIDTH, HEIGHT), (15, 15, 18))
   board_resized = board_pil.resize(
@@ -733,6 +820,26 @@ def create_reel_frame_array(
     )
   if info_text:
     draw_centered_text(draw, info_text, 375, get_font(28), WIDTH, fill="#A8B3C7")
+  if status_text:
+    badge_fill = "#8B1E2D" if status_text == "CHECKMATE" else "#A05A00"
+    draw.rounded_rectangle(
+        (820, 300, 1010, 362),
+        radius=18,
+        fill=badge_fill,
+        outline="#FFFFFF",
+        width=3,
+    )
+    status_font = get_font(27)
+    status_bbox = draw.textbbox((0, 0), status_text, font=status_font)
+    status_x = 915 - (status_bbox[2] - status_bbox[0]) // 2
+    draw.text(
+        (status_x, 315),
+        status_text,
+        font=status_font,
+        fill="#FFFFFF",
+        stroke_width=1,
+        stroke_fill="#000000",
+    )
 
   action_font = get_font(28)
   like_box = (260, 1415, 500, 1467)
@@ -801,7 +908,7 @@ def create_reel_frame_array(
           stroke_fill="#000000",
       )
 
-  return np.array(canvas)
+  return validate_reel_frame(np.asarray(canvas, dtype=np.uint8))
 
 
 # ---------------- GITHUB SECRET AUTOMATIC UPDATE ----------------
@@ -976,25 +1083,36 @@ def upload_video_google_api(video_path, title, description, tags=None):
         "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
     }
 
-    print("📦 Uploading video via YouTube API...")
-    media = MediaFileUpload(
-        video_path, chunksize=-1, resumable=True, mimetype="video/mp4"
-    )
+    for attempt in range(YOUTUBE_UPLOAD_ATTEMPTS):
+      try:
+        print(
+            f"📦 Uploading video via YouTube API"
+            f" (attempt {attempt + 1}/{YOUTUBE_UPLOAD_ATTEMPTS})..."
+        )
+        media = MediaFileUpload(
+            video_path, chunksize=-1, resumable=True, mimetype="video/mp4"
+        )
+        request = youtube.videos().insert(
+            part=",".join(body.keys()), body=body, media_body=media
+        )
 
-    request = youtube.videos().insert(
-        part=",".join(body.keys()), body=body, media_body=media
-    )
+        response = None
+        while response is None:
+          status, response = request.next_chunk()
+          if status:
+            print(f"⏳ Upload progress: {int(status.progress() * 100)}%")
 
-    response = None
-    while response is None:
-      status, response = request.next_chunk()
-      if status:
-        print(f"⏳ Upload progress: {int(status.progress() * 100)}%")
-
-    video_id = response.get("id")
-    print(f"✅ Video successfully uploaded! Video ID: {video_id}")
-    print(f"🔗 YouTube Short URL: https://youtube.com/shorts/{video_id}")
-    return True
+        video_id = response.get("id")
+        print(f"✅ Video successfully uploaded! Video ID: {video_id}")
+        print(f"🔗 YouTube Short URL: https://youtube.com/shorts/{video_id}")
+        return True
+      except Exception as exc:
+        if attempt + 1 >= YOUTUBE_UPLOAD_ATTEMPTS:
+          raise
+        delay = min(30.0, 2.0 * (2 ** attempt))
+        print(f"⚠️ Upload attempt {attempt + 1} failed: {exc}")
+        print(f"Retrying upload in {delay:.0f}s...")
+        time.sleep(delay)
 
   except Exception as e:
     print(f"❌ YouTube Data API v3 Upload failed: {e}")
@@ -1012,6 +1130,15 @@ def run_pipeline():
   puzzle_id = puzzle_data.get("id", "unknown")
   puzzle_rating = puzzle_data.get("rating", "unrated")
   puzzle_themes = puzzle_data.get("themes", [])
+  primary_theme = get_primary_puzzle_theme(puzzle_themes)
+  side_name = "White to move" if board.turn == chess.WHITE else "Black to move"
+  print(
+      "📊 Puzzle summary:"
+      f" id={puzzle_id}"
+      f" rating={puzzle_rating}"
+      f" side={side_name}"
+      f" theme={primary_theme or 'Tactical'}"
+  )
   info_text = f"Puzzle rating: {puzzle_rating}"
   last_move_text = f"Opponent's last move: {last_opponent_move}"
 
@@ -1050,6 +1177,15 @@ def run_pipeline():
   first_solution_san = "N/A"
   solution_board = board.copy()
   solution_move_number = 0
+  previous_solution_frame = create_reel_frame_array(
+      puzzle_board_pil,
+      hook,
+      side_text,
+      footer_text="Find the move!",
+      info_text=info_text,
+      caption="The puzzle position",
+      puzzle_link=puzzle_url,
+  )
 
   for move_uci in solution_moves or []:
     try:
@@ -1082,20 +1218,32 @@ def run_pipeline():
         )
 
       commentary = f"Move {move_number}: {san}"
-      solution_frames.append(
-          create_reel_frame_array(
-              generate_board_pil(
-                  solution_board, arrows=[arrow], perspective=board.turn
-              ),
-              solution_hook,
-              solution_side,
-              footer_text=f"Move {move_number}: {san}",
-              is_solution=True,
-              info_text=info_text,
-              caption=commentary,
-              puzzle_link=puzzle_url,
+      target_solution_frame = create_reel_frame_array(
+          generate_board_pil(
+              solution_board, arrows=[arrow], perspective=board.turn
+          ),
+          solution_hook,
+          solution_side,
+          footer_text=f"Move {move_number}: {san}",
+          is_solution=True,
+          info_text=info_text,
+          caption=commentary,
+          puzzle_link=puzzle_url,
+          status_text=(
+              "CHECKMATE"
+              if solution_board.is_checkmate()
+              else "CHECK"
+              if solution_board.is_check()
+              else None
+          ),
+      )
+      solution_frames.extend(
+          create_move_transition_frames(
+              previous_solution_frame,
+              target_solution_frame,
           )
       )
+      previous_solution_frame = target_solution_frame
       solution_captions.append(commentary)
       solution_speech.append(spoken_line)
     except (ValueError, chess.IllegalMoveError):
@@ -1151,10 +1299,10 @@ def run_pipeline():
   v1 = v2 = sfx = background = clip1 = clip2 = final_video = None
 
   try:
-    v1 = raw_v1.with_start(0.2)
+    v1 = normalize_audio_clip(raw_v1).with_start(0.2)
     puzzle_duration = max(MIN_PUZZLE_SECONDS, v1.duration + 0.4)
     solution_duration = max(MIN_SOLUTION_SECONDS, raw_v2.duration + 0.4)
-    v2 = raw_v2.with_start(puzzle_duration + 0.2)
+    v2 = normalize_audio_clip(raw_v2).with_start(puzzle_duration + 0.2)
     sfx = raw_sfx.with_start(puzzle_duration)
     voice_intervals = [
         (0.2, min(puzzle_duration, 0.2 + raw_v1.duration)),
@@ -1171,11 +1319,22 @@ def run_pipeline():
     )
 
     puzzle_clips = []
-    remaining_duration = puzzle_duration
-    for countdown in range(COUNTDOWN_SECONDS, -1, -1):
-      segment_duration = min(
-          puzzle_duration / (COUNTDOWN_SECONDS + 1), remaining_duration
-      )
+    countdown_segments = [
+        (COUNTDOWN_SECONDS, 0.0, 7.0),
+        (7, 7.0, 8.0),
+        (6, 8.0, 8.5),
+        (5, 8.5, 9.0),
+        (4, 9.0, 9.4),
+        (3, 9.4, 9.7),
+        (2, 9.7, 9.85),
+        (1, 9.85, 10.0),
+        (0, 10.0, puzzle_duration),
+    ]
+    for countdown, segment_start, segment_end in countdown_segments:
+      segment_duration = max(0.05, segment_end - segment_start)
+      if segment_start >= puzzle_duration:
+        continue
+      segment_duration = min(segment_duration, puzzle_duration - segment_start)
       puzzle_frame = create_reel_frame_array(
           puzzle_board_pil,
           hook,
@@ -1190,9 +1349,6 @@ def run_pipeline():
       puzzle_clips.append(
           mp.ImageClip(puzzle_frame).with_duration(segment_duration)
       )
-      remaining_duration -= segment_duration
-      if remaining_duration <= 0:
-        break
 
     clip1 = mp.concatenate_videoclips(puzzle_clips, method="compose")
     solution_frame_duration = solution_duration / len(solution_frames)
@@ -1218,6 +1374,12 @@ def run_pipeline():
         ffmpeg_params=["-crf", "18"],
         logger=None,
     )
+    print(
+        "🎞️ Render summary:"
+        f" duration={final_video.duration:.2f}s"
+        f" fps={FPS}"
+        f" output={temp_video}"
+    )
 
   finally:
     for clip in [
@@ -1238,10 +1400,8 @@ def run_pipeline():
         chess_sfx,
         background_audio,
     ]:
-      if preview_mode and temporary_file == background_audio:
-        continue
-      if os.path.exists(temporary_file):
-        os.remove(temporary_file)
+      if temporary_file:
+        remove_temporary_files([temporary_file])
 
   if preview_mode or "--no-upload" in sys.argv:
     print(f"✅ Video generated locally at: '{temp_video}' (Upload skipped).")
@@ -1269,7 +1429,11 @@ def run_pipeline():
       "#chessendgame #magnuscarlsenendgame #chesspuzzle #chesspuzzles #hardchesspuzzle #grandmasterpuzzle #chesstactics #endgamepuzzle #chesscalculation #findthebestmove #brilliantchessmove #carlsenchess #chessstrategy #endgametechnique #rookendgame #grandmasterchess #chessimprovement #chessshorts #lichesspuzzle #chesschallenge #gmchesspuzzle #difficultchesspuzzle #chessmasterclass #chessbrilliance #chesstacticspuzzle #chesspuzzlesolution"
   )
 
-  upload_video_google_api(temp_video, yt_title, yt_description)
+  uploaded = upload_video_google_api(temp_video, yt_title, yt_description)
+  if uploaded:
+    removed_count = remove_temporary_files([temp_video])
+    if removed_count:
+      print("🧹 Removed temporary rendered MP4 after successful upload.")
 
 if __name__ == "__main__":
   run_pipeline()

@@ -1,14 +1,6 @@
 name: Generate YouTube Short
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "script.py"
-      - "requirements.txt"
-      - "piece_assets/**"
-      - ".github/workflows/youtube.yml"
   workflow_dispatch:
   schedule:
     - cron: "30 0 * * *"   # 06:00 IST, once per day
