@@ -32,7 +32,7 @@ import chess.pgn
 import edge_tts
 import numpy as np
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 from scipy.io import wavfile
 
 # MoviePy 2.x Import Standard
@@ -60,33 +60,29 @@ FPS = 30
 MIN_PUZZLE_SECONDS = 10.0
 COUNTDOWN_SECONDS = 10
 MIN_SOLUTION_SECONDS = 4.0
-MIN_PUZZLE_RATING = int(os.environ.get("MIN_PUZZLE_RATING", "2500"))
+MIN_PUZZLE_RATING = int(os.environ.get("MIN_PUZZLE_RATING", "2600"))
 PUZZLE_FETCH_ATTEMPTS = int(os.environ.get("PUZZLE_FETCH_ATTEMPTS", "8"))
 VOICE_NAME = os.environ.get("VOICE_NAME", "en-US-ChristopherNeural")
 BACKGROUND_VOLUME = float(os.environ.get("BACKGROUND_VOLUME", "0.35"))
+MIN_SOLUTION_MOVES = int(os.environ.get("MIN_SOLUTION_MOVES", "2"))
+MAX_SOLUTION_MOVES = int(os.environ.get("MAX_SOLUTION_MOVES", "5"))
+PUZZLE_HISTORY_LIMIT = int(os.environ.get("PUZZLE_HISTORY_LIMIT", "100"))
 
 HOOKS = [
-    "🔥 ONLY 1% CAN SOLVE THIS",
     "♟️ FIND THE BEST MOVE",
     "🧠 CAN YOU SOLVE THIS?",
-    "😈 MOST PLAYERS MISS THIS",
-    "⏳ YOU HAVE 10 SECONDS",
-    "👑 GRANDMASTERS SEE THIS INSTANTLY",
-    "😱 LOOKS WINNING... BUT IT'S A TRAP",
-    "⚡ 3 SECONDS TO SAVE THE GAME",
-    "💣 THERE IS ONLY ONE WINNING MOVE",
-    "🎯 PROOF YOU HAVE 2000+ ELO",
-    "☠️ BRUTAL CHECKMATE INCOMING",
-    "🔥 SACRIFICE EVERYTHING FOR THE WIN",
-    "🚨 QUICK! SPOT THE DIRTY TACTIC",
+    "⏳ 10 SECONDS TO FIND THE MOVE",
+    "🔥 SPOT THE TACTICAL OPPORTUNITY",
+    "🎯 CAN YOU CALCULATE THE LINE?",
+    "♟️ WHITE TO MOVE. CAN YOU WIN?",
+    "♟️ BLACK TO MOVE. CAN YOU WIN?",
 ]
 
 TITLE_TEMPLATES = [
-    "{hook} ({rating} ELO) #Shorts",
+    "{hook} | {rating} Rating #Shorts",
     "Can You Find the Winning Move for {side}? | {rating} Rating #Shorts",
-    "Chess Puzzle # {puzzle_id}: {hook} #Shorts",
-    "Only {difficulty}% Can Solve This! ({side}) #Shorts",
-    "Master-Level Chess Puzzle | Can You Solve It? #Shorts",
+    "Chess Puzzle #{puzzle_id}: {primary_theme} | {side} #Shorts",
+    "{primary_theme} Chess Puzzle | {difficulty} | {side} #Shorts",
 ]
 
 
@@ -179,7 +175,11 @@ def san_move_to_spoken_text(san_move):
   if not san_move:
     return "the opponent's move"
 
-  san_clean = san_move.replace("+", " check").replace("#", " checkmate")
+  san_clean = san_move.strip()
+  checkmate = san_clean.endswith("#")
+  check = san_clean.endswith("+")
+  san_clean = san_clean.rstrip("+#")
+
   piece_map = {
       "K": "king",
       "Q": "queen",
@@ -187,18 +187,43 @@ def san_move_to_spoken_text(san_move):
       "B": "bishop",
       "N": "knight",
   }
-  if san_clean[0] in piece_map:
+  if san_clean in ("O-O", "0-0"):
+    spoken = "castles kingside"
+  elif san_clean in ("O-O-O", "0-0-0"):
+    spoken = "castles queenside"
+  elif "x" in san_clean and "=" in san_clean:
+    source_capture, promotion = san_clean.split("=", 1)
+    spoken = (
+        f"pawn captures {source_capture.replace('x', '')}, "
+        f"promoting to {piece_map.get(promotion, promotion)}"
+    )
+  elif "=" in san_clean:
+    square, promoted_piece = san_clean.split("=", 1)
+    spoken = f"pawn promotes to {piece_map.get(promoted_piece, promoted_piece)} on {square}"
+  elif san_clean and san_clean[0] in piece_map:
     piece = piece_map[san_clean[0]]
     move_body = san_clean[1:]
     if "x" in move_body:
-      return f"{piece} takes {move_body.replace('x', '')}"
-    return f"{piece} to {move_body}"
+      spoken = f"{piece} captures {move_body.replace('x', '')}"
+    elif "=" in move_body:
+      square, promoted_piece = move_body.split("=", 1)
+      spoken = f"{piece} promotes to {piece_map.get(promoted_piece, promoted_piece)} on {square}"
+    else:
+      spoken = f"{piece} moves to {move_body}"
+  elif "x" in san_clean:
+    _, destination = san_clean.split("x", 1)
+    spoken = f"pawn captures on {destination}"
+  elif "=" in san_clean:
+    square, promoted_piece = san_clean.split("=", 1)
+    spoken = f"pawn promotes to {piece_map.get(promoted_piece, promoted_piece)} on {square}"
+  else:
+    spoken = f"pawn moves to {san_clean}"
 
-  return (
-      f"pawn takes {san_clean.replace('x', '')}"
-      if "x" in san_clean
-      else f"pawn to {san_clean}"
-  )
+  if checkmate:
+    spoken += ", checkmate"
+  elif check:
+    spoken += ", check"
+  return spoken
 
 
 def generate_chess_move_sound(
@@ -271,7 +296,8 @@ def fetch_puzzle_from_lichess():
   headers = {"Accept": "application/json", "User-Agent": "ChessShortsBot/5.0"}
   candidates = []
   try:
-    seen_ids = set(json.loads(PUZZLE_HISTORY_FILE.read_text(encoding="utf-8")))
+    stored_history = json.loads(PUZZLE_HISTORY_FILE.read_text(encoding="utf-8"))
+    seen_ids = set(stored_history if isinstance(stored_history, list) else [])
   except (FileNotFoundError, json.JSONDecodeError):
     seen_ids = set()
 
@@ -291,7 +317,21 @@ def fetch_puzzle_from_lichess():
     puzzle_id = puzzle_json.get("puzzle", {}).get("id")
     if puzzle_id in seen_ids:
       continue
-    rating = puzzle_json.get("puzzle", {}).get("rating")
+    puzzle_data = puzzle_json.get("puzzle", {})
+    rating = puzzle_data.get("rating")
+    solution = puzzle_data.get("solution", [])
+    themes = puzzle_data.get("themes", [])
+    if not isinstance(solution, list):
+      continue
+    if not MIN_SOLUTION_MOVES <= len(solution) <= MAX_SOLUTION_MOVES:
+      continue
+    unsuitable_themes = {"opening", "middlegame", "oneMove"}
+    if unsuitable_themes.intersection(set(themes)):
+      continue
+    try:
+      get_board_from_puzzle_json(puzzle_json)
+    except (ValueError, chess.IllegalMoveError):
+      continue
     if isinstance(rating, int):
       candidates.append((rating, puzzle_json))
       if rating >= MIN_PUZZLE_RATING:
@@ -308,7 +348,7 @@ def fetch_puzzle_from_lichess():
   puzzle_id = selected.get("puzzle", {}).get("id")
   if not puzzle_id:
     raise ValueError("Lichess puzzle response did not include an ID.")
-  history = list(seen_ids | {puzzle_id})[-100:]
+  history = list(seen_ids | {puzzle_id})[-PUZZLE_HISTORY_LIMIT:]
   PUZZLE_HISTORY_FILE.write_text(json.dumps(history), encoding="utf-8")
 
   puzzle_link = f"https://lichess.org/training/{puzzle_id}"
@@ -340,6 +380,33 @@ def get_primary_puzzle_theme(themes):
       for character in theme
   ).strip()
   return readable_theme.title()
+
+
+THEME_HOOKS = {
+    "mate": "♛ SPOT THE CHECKMATE",
+    "mateIn1": "♛ FIND MATE IN ONE",
+    "mateIn2": "♛ CALCULATE THE MATE",
+    "fork": "🍴 FIND THE FORK",
+    "pin": "📌 SPOT THE PIN",
+    "skewer": "🎯 FIND THE SKEWER",
+    "sacrifice": "⚡ SPOT THE SACRIFICIAL IDEA",
+    "discoveredAttack": "🔍 FIND THE DISCOVERED ATTACK",
+    "deflection": "↩️ DEFLECT THE DEFENDER",
+    "defensiveMove": "🛡️ FIND THE BEST DEFENSE",
+    "endgame": "👑 SOLVE THE ENDGAME",
+    "rookEndgame": "🏰 FIND THE ROOK ENDGAME MOVE",
+    "promotion": "👑 CAN YOU PROMOTE?",
+    "doubleCheck": "⚡ FIND THE DOUBLE CHECK",
+}
+
+
+def get_theme_hook(themes, side_name):
+  for theme in themes or []:
+    hook = THEME_HOOKS.get(theme)
+    if hook:
+      return hook
+  side = side_name.split()[0].upper()
+  return f"♟️ CAN {side} FIND THE WINNING MOVE?"
 
 
 def get_board_from_puzzle_json(puzzle_json):
@@ -391,6 +458,14 @@ def get_piece_image(symbol, size):
     return piece_image_cache[cache_key]
 
   asset_name = ("w" if symbol.isupper() else "b") + symbol.upper()
+  local_path = Path(__file__).resolve().parent / "piece_assets" / f"{asset_name}.png"
+  if local_path.exists():
+    img = Image.open(local_path).convert("RGBA")
+    if img.size != (size, size):
+      img = img.resize((size, size), Image.Resampling.LANCZOS)
+    piece_image_cache[cache_key] = img
+    return img
+
   url = f"https://raw.githubusercontent.com/lichess-org/lila/master/public/piece/cburnett/{asset_name}.svg"
 
   try:
@@ -491,9 +566,93 @@ def generate_board_pil(board, arrows=None, size_px=BOARD_SIZE, perspective=None)
       draw.rectangle(
           (x, y, x + square_size, y + square_size),
           fill=(
-              light_square if (file_index + rank_index) % 2 == 0 else dark_square
+              dark_square if (file_index + rank_index) % 2 == 0 else light_square
           ),
       )
+
+  if board.is_check():
+    checked_king = board.king(board.turn)
+    if checked_king is not None:
+      king_file = chess.square_file(checked_king)
+      king_rank = chess.square_rank(checked_king)
+      if perspective == chess.WHITE:
+        king_x = king_file * square_size
+        king_y = (7 - king_rank) * square_size
+      else:
+        king_x = (7 - king_file) * square_size
+        king_y = king_rank * square_size
+      check_overlay = Image.new("RGBA", (square_size, square_size), (232, 72, 85, 145))
+      image.paste(check_overlay, (king_x, king_y), check_overlay)
+
+  if arrows:
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    overlay_draw = ImageDraw.Draw(overlay)
+    for arrow in arrows:
+      highlight_color = (*ImageColor.getrgb(arrow.color), 115)
+      for square in (arrow.tail, arrow.head):
+        file_index = chess.square_file(square)
+        rank_index = chess.square_rank(square)
+        if perspective == chess.WHITE:
+          x = file_index * square_size
+          y = (7 - rank_index) * square_size
+        else:
+          x = (7 - file_index) * square_size
+          y = rank_index * square_size
+        overlay_draw.rectangle(
+            (x, y, x + square_size - 1, y + square_size - 1),
+            fill=highlight_color,
+        )
+        overlay_draw.rectangle(
+            (x + 5, y + 5, x + square_size - 6, y + square_size - 6),
+            outline=arrow.color,
+            width=max(4, square_size // 20),
+        )
+    image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+    draw = ImageDraw.Draw(image)
+
+  coordinate_font = get_font(max(18, square_size // 7))
+  for index in range(8):
+    if perspective == chess.WHITE:
+      file_name = chr(ord("a") + index)
+      rank_name = str(8 - index)
+      file_x = index * square_size
+      rank_y = index * square_size
+    else:
+      file_name = chr(ord("h") - index)
+      rank_name = str(index + 1)
+      file_x = index * square_size
+      rank_y = index * square_size
+
+    rank_file_index = chess.square_file(chess.parse_square(f"{file_name}1"))
+    display_rank = int(rank_name)
+    bottom_square_is_dark = (
+        rank_file_index + (display_rank - 1)
+    ) % 2 == 0
+    file_fill = "#F0D9B5" if bottom_square_is_dark else "#5A3D24"
+    draw.text(
+        (
+            file_x + square_size - coordinate_font.size - 8,
+            7 * square_size + square_size - coordinate_font.size - 5,
+        ),
+        file_name,
+        font=coordinate_font,
+        fill=file_fill,
+        stroke_width=1,
+        stroke_fill="#000000",
+    )
+
+    rank_square_is_dark = (
+        (0 + (display_rank - 1))
+    ) % 2 == 0
+    rank_fill = "#F0D9B5" if rank_square_is_dark else "#5A3D24"
+    draw.text(
+        (7, rank_y + 5),
+        rank_name,
+        font=coordinate_font,
+        fill=rank_fill,
+        stroke_width=1,
+        stroke_fill="#000000",
+    )
 
   for square, piece in board.piece_map().items():
     file_index = chess.square_file(square)
@@ -627,13 +786,14 @@ def create_reel_frame_array(
     )
 
   if caption:
-    caption_font = get_font(30)
-    draw.rounded_rectangle((90, 1800, 990, 1890), radius=18, fill="#000000")
-    for line_index, line in enumerate(fit_text(caption, limit=48)[:2]):
+    caption_font = get_font(34)
+    draw.rounded_rectangle((70, 1788, 1010, 1902), radius=20, fill="#050505")
+    draw.rounded_rectangle((70, 1788, 1010, 1902), radius=20, outline="#333333", width=3)
+    for line_index, line in enumerate(fit_text(caption, limit=42)[:2]):
       draw_centered_text(
           draw,
           line,
-          1808 + line_index * 34,
+          1810 + line_index * 38,
           caption_font,
           WIDTH,
           fill="#FFFFFF",
@@ -855,9 +1015,9 @@ def run_pipeline():
   info_text = f"Puzzle rating: {puzzle_rating}"
   last_move_text = f"Opponent's last move: {last_opponent_move}"
 
-  hook = random.choice(HOOKS)
   side_name = "White to move" if board.turn == chess.WHITE else "Black to move"
   side_text = "WHITE TO MOVE" if board.turn == chess.WHITE else "BLACK TO MOVE"
+  hook = get_theme_hook(puzzle_themes, side_name)
   opponent_arrow = None
   last_move_uci = puzzle_data.get("lastMove")
   if not last_move_uci:
@@ -1095,7 +1255,8 @@ def run_pipeline():
       rating=puzzle_rating,
       side="White" if board.turn == chess.WHITE else "Black",
       puzzle_id=puzzle_id,
-      difficulty="1" if difficulty_label == "Grandmaster Level" else "5",
+      difficulty=difficulty_label,
+      primary_theme=primary_theme or "Tactical",
   )
   if primary_theme:
     yt_title = f"{yt_title} | {primary_theme} | {difficulty_label}"

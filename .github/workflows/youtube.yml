@@ -11,10 +11,7 @@ on:
       - ".github/workflows/youtube.yml"
   workflow_dispatch:
   schedule:
-    - cron: "30 0 * * *"   # 06:00 IST
-    - cron: "30 6 * * *"   # 12:00 IST
-    - cron: "30 12 * * *"  # 18:00 IST
-    - cron: "30 15 * * *"  # 21:00 IST
+    - cron: "30 0 * * *"   # 06:00 IST, once per day
 
 concurrency:
   group: youtube-short-pipeline
@@ -54,7 +51,7 @@ jobs:
           YOUTUBE_TOKEN_JSON: ${{ secrets.YOUTUBE_TOKEN_JSON }}
           OUTPUT_DIR: /tmp/youtube-auto
           PUZZLE_FETCH_ATTEMPTS: "8"
-          MIN_PUZZLE_RATING: "2000"
+          MIN_PUZZLE_RATING: "2600"
         run: python script.py
 
       - name: Automatically Update GitHub Secret
